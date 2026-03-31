@@ -20,8 +20,6 @@ import { STLLoader } from "../include/STLLoader";
 import { GLTFLoader } from "../include/GLTFLoader";
 import { WsLoadingManager } from "./WsLoadingManager";
 
-import * as JSZip from "jszip";
-
 export type FindResourceCb = (uri: string, cb: any) => void;
 
 enum JointTypes {
@@ -33,6 +31,135 @@ enum JointTypes {
   SCREW = 6,
   GEARBOX = 7,
   FIXED = 8,
+}
+
+type ThumbnailArchiveEntry = {
+  name: string;
+  data: Uint8Array;
+};
+
+const crc32Table = (() => {
+  const table = new Uint32Array(256);
+
+  for (let index = 0; index < table.length; index++) {
+    let value = index;
+
+    for (let bit = 0; bit < 8; bit++) {
+      value =
+        value & 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1;
+    }
+
+    table[index] = value >>> 0;
+  }
+
+  return table;
+})();
+
+const textEncoder = new TextEncoder();
+
+function getCrc32(data: Uint8Array): number {
+  let value = 0xffffffff;
+
+  data.forEach((byte) => {
+    value = crc32Table[(value ^ byte) & 0xff] ^ (value >>> 8);
+  });
+
+  return (value ^ 0xffffffff) >>> 0;
+}
+
+function getDosTimestamp(date: Date) {
+  const year = Math.max(date.getFullYear(), 1980);
+  const month = date.getMonth() + 1;
+  const day = date.getDate();
+  const hours = date.getHours();
+  const minutes = date.getMinutes();
+  const seconds = Math.floor(date.getSeconds() / 2);
+
+  return {
+    date: ((year - 1980) << 9) | (month << 5) | day,
+    time: (hours << 11) | (minutes << 5) | seconds,
+  };
+}
+
+function setUint16(view: DataView, offset: number, value: number): void {
+  view.setUint16(offset, value, true);
+}
+
+function setUint32(view: DataView, offset: number, value: number): void {
+  view.setUint32(offset, value >>> 0, true);
+}
+
+function createStoredZipBlob(entries: ThumbnailArchiveEntry[]): Blob {
+  const localParts: Uint8Array[] = [];
+  const centralParts: Uint8Array[] = [];
+  const now = getDosTimestamp(new Date());
+  let offset = 0;
+
+  entries.forEach((entry) => {
+    const name = textEncoder.encode(entry.name);
+    const crc32 = getCrc32(entry.data);
+    const localHeader = new Uint8Array(30 + name.length);
+    const localView = new DataView(localHeader.buffer);
+
+    setUint32(localView, 0, 0x04034b50);
+    setUint16(localView, 4, 20);
+    setUint16(localView, 6, 0);
+    setUint16(localView, 8, 0);
+    setUint16(localView, 10, now.time);
+    setUint16(localView, 12, now.date);
+    setUint32(localView, 14, crc32);
+    setUint32(localView, 18, entry.data.length);
+    setUint32(localView, 22, entry.data.length);
+    setUint16(localView, 26, name.length);
+    setUint16(localView, 28, 0);
+    localHeader.set(name, 30);
+
+    const centralHeader = new Uint8Array(46 + name.length);
+    const centralView = new DataView(centralHeader.buffer);
+
+    setUint32(centralView, 0, 0x02014b50);
+    setUint16(centralView, 4, 20);
+    setUint16(centralView, 6, 20);
+    setUint16(centralView, 8, 0);
+    setUint16(centralView, 10, 0);
+    setUint16(centralView, 12, now.time);
+    setUint16(centralView, 14, now.date);
+    setUint32(centralView, 16, crc32);
+    setUint32(centralView, 20, entry.data.length);
+    setUint32(centralView, 24, entry.data.length);
+    setUint16(centralView, 28, name.length);
+    setUint16(centralView, 30, 0);
+    setUint16(centralView, 32, 0);
+    setUint16(centralView, 34, 0);
+    setUint16(centralView, 36, 0);
+    setUint32(centralView, 38, 0);
+    setUint32(centralView, 42, offset);
+    centralHeader.set(name, 46);
+
+    localParts.push(localHeader, entry.data);
+    centralParts.push(centralHeader);
+    offset += localHeader.length + entry.data.length;
+  });
+
+  const centralDirectorySize = centralParts.reduce(
+    (size, part) => size + part.length,
+    0,
+  );
+  const endOfCentralDirectory = new Uint8Array(22);
+  const endView = new DataView(endOfCentralDirectory.buffer);
+
+  setUint32(endView, 0, 0x06054b50);
+  setUint16(endView, 4, 0);
+  setUint16(endView, 6, 0);
+  setUint16(endView, 8, entries.length);
+  setUint16(endView, 10, entries.length);
+  setUint32(endView, 12, centralDirectorySize);
+  setUint32(endView, 16, offset);
+  setUint16(endView, 20, 0);
+
+  return new Blob([...localParts, ...centralParts, endOfCentralDirectory], {
+    type: "application/zip",
+  });
 }
 
 /**
@@ -2841,17 +2968,21 @@ export class Scene {
   public createThumbnails(filename: string, center: THREE.Vector3): void {
     // Auxiliary method to return the canvas as a Promise.
     // This allows us to download all the images when they are ready.
-    function getCanvasBlob(canvas: HTMLCanvasElement) {
+    function getCanvasBlob(canvas: HTMLCanvasElement): Promise<Blob> {
       return new Promise((resolve, reject) => {
         canvas.toBlob(function (blob: Blob | null) {
+          if (!blob) {
+            reject(new Error("Unable to create thumbnail blob."));
+            return;
+          }
+
           resolve(blob);
         });
       });
     }
 
-    let zip: JSZip = new JSZip();
     const canvas = this.getDomElement();
-    const promises = [];
+    const promises: Promise<Blob>[] = [];
 
     // Directional light and target.
     const lightTarget = new THREE.Object3D();
@@ -2874,9 +3005,6 @@ export class Scene {
     light.position.copy(this.camera.position);
     this.render(0);
     const perspective = getCanvasBlob(canvas);
-    perspective.then(function (blob) {
-      zip.file("thumbnails/1.png", <Blob>blob);
-    });
     promises.push(perspective);
 
     // Top
@@ -2886,9 +3014,6 @@ export class Scene {
     light.position.copy(this.camera.position);
     this.render(0);
     const top = getCanvasBlob(canvas);
-    top.then(function (blob) {
-      zip.file("thumbnails/2.png", <Blob>blob);
-    });
     promises.push(top);
 
     // Front
@@ -2900,9 +3025,6 @@ export class Scene {
     light.position.copy(this.camera.position);
     this.render(0);
     const front = getCanvasBlob(canvas);
-    front.then(function (blob) {
-      zip.file("thumbnails/3.png", <Blob>blob);
-    });
     promises.push(front);
 
     // Side
@@ -2914,9 +3036,6 @@ export class Scene {
     light.position.copy(this.camera.position);
     this.render(0);
     const side = getCanvasBlob(canvas);
-    side.then(function (blob) {
-      zip.file("thumbnails/4.png", <Blob>blob);
-    });
     promises.push(side);
 
     // Back
@@ -2929,13 +3048,20 @@ export class Scene {
     light.position.add(new THREE.Vector3(-2000, 0, 0));
     this.render(0);
     const back = getCanvasBlob(canvas);
-    back.then(function (blob) {
-      zip.file("thumbnails/5.png", <Blob>blob);
-    });
     promises.push(back);
 
-    Promise.all(promises).then(() => {
-      zip.generateAsync({ type: "blob" }).then(function (content: any) {
+    Promise.all(promises)
+      .then(async (blobs) => {
+        const entries = await Promise.all(
+          blobs.map(async (blob, index) => ({
+            name: `thumbnails/${index + 1}.png`,
+            data: new Uint8Array(await blob.arrayBuffer()),
+          })),
+        );
+
+        return createStoredZipBlob(entries);
+      })
+      .then((content) => {
         const url = URL.createObjectURL(content);
         const linkElement = document.createElement("a");
         linkElement.href = url;
@@ -2944,11 +3070,14 @@ export class Scene {
         linkElement.dispatchEvent(new MouseEvent("click"));
         document.body.removeChild(linkElement);
         URL.revokeObjectURL(url);
+      })
+      .catch((error) => {
+        console.error("Unable to create thumbnails archive.", error);
+      })
+      .finally(() => {
+        this.scene.remove(light);
+        this.scene.remove(lightTarget);
       });
-
-      this.scene.remove(light);
-      this.scene.remove(lightTarget);
-    });
   }
 
   /**
